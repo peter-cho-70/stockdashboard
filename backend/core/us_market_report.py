@@ -1270,7 +1270,7 @@ def generate_us_morning_report(
         if data.get("title") and not existing.body_markdown.startswith("#"):
             existing.body_markdown = f"# {data['title']}\n\n{existing.body_markdown}"
         existing.status = "ready"
-        existing.model = settings.gemini_model
+        existing.model = client.last_model or settings.gemini_model
         existing.generated_at = utc_now()
         existing.error_message = None
         db.commit()

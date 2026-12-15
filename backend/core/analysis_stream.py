@@ -4,6 +4,7 @@ AI 분석 SSE 스트리밍 — 진행 로그를 실시간 전송
 """
 import asyncio
 import json
+import contextvars
 import threading
 from typing import Any, Callable, Optional
 
@@ -167,7 +168,7 @@ async def stream_analysis(
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=contextvars.copy_context().run, args=(worker,), daemon=True).start()
 
     async def event_generator():
         yield _sse_event("start", {"message": "분석 시작"})

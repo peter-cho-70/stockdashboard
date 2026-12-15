@@ -2,12 +2,15 @@
 config/database.py
 SQLAlchemy 데이터베이스 모델 및 연결 관리
 """
+from contextvars import ContextVar
 from datetime import datetime
+from pathlib import Path
 from sqlalchemy import (
     create_engine, event, Column, Integer, String, Float,
     DateTime, Boolean, Text, ForeignKey, UniqueConstraint
 )
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
+from sqlalchemy.pool import NullPool
 from config.settings import get_settings
 
 settings = get_settings()
@@ -25,7 +28,25 @@ def _set_sqlite_pragma(dbapi_conn, _record):
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA busy_timeout=30000")
     cursor.close()
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+_RealSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# 가림 모드(core/privacy_mode.py): 화면 요청만 더미 DB를 쓰고 백그라운드 작업은 실제 DB를 쓴다
+real_db_path = lambda: Path(settings.db_path).expanduser().resolve()
+DUMMY_DB_PATH = Path(__file__).resolve().parent.parent / "stockmind.dummy.db"
+dummy_context: ContextVar[bool] = ContextVar("dummy_context", default=False)
+_DummySession = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=create_engine(
+        f"sqlite:///{DUMMY_DB_PATH}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=NullPool,  # 파일을 새로 만들 때 이전 연결이 남지 않게
+    ),
+)
+
+
+def SessionLocal():
+    return _DummySession() if dummy_context.get() else _RealSession()
 
 
 class Base(DeclarativeBase):
@@ -143,6 +164,79 @@ class TradeJournalEntry(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     trade = relationship("PortfolioTrade", backref="journal_entry")
+
+
+# ─────────────────────────────────────────────
+# 모의투자 — 현재 보유종목으로 시작해 "손절·익절 + 상승여력 종목 재투자" 규칙을 가상 실행하고
+# 아무것도 안 한 경우(보유 유지)와 수익률을 비교한다.
+# ─────────────────────────────────────────────
+class PaperSim(Base):
+    __tablename__ = "paper_sims"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False)
+    status = Column(String(10), default="active")  # active | closed
+    started_at = Column(String(10), nullable=False)  # YYYY-MM-DD
+    initial_cash = Column(Float, default=0)          # 시작 시 추가한 가상 현금
+    cash = Column(Float, default=0)
+    config = Column(Text, nullable=False)            # 규칙 파라미터 JSON
+    baseline = Column(Text, nullable=False)          # 시작 시점 보유종목 JSON (보유 유지 비교군)
+    pending = Column(Text, nullable=True)            # 익일 시가에 체결될 재투자 주문 JSON
+    last_run_at = Column(DateTime, nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PaperPosition(Base):
+    __tablename__ = "paper_positions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sim_id = Column(Integer, ForeignKey("paper_sims.id"), nullable=False, index=True)
+    symbol = Column(String(20), nullable=False)
+    name = Column(String(100), nullable=False)
+    qty = Column(Float, default=0)
+    avg_price = Column(Float, default=0)
+    current_price = Column(Float, default=0)
+    origin = Column(String(10), default="holding")  # holding(시작 보유분) | reinvest(재투자 매수)
+    entry_date = Column(String(10), nullable=False)
+    last_tp_price = Column(Float, nullable=True)    # 마지막 부분 익절가 (이후 다음 익절 기준)
+    target_upside_pct = Column(Float, nullable=True)  # 매수 당시 상승여력(%)
+
+    __table_args__ = (UniqueConstraint("sim_id", "symbol", name="uq_paper_position_sim_symbol"),)
+
+
+class PaperTrade(Base):
+    __tablename__ = "paper_trades"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sim_id = Column(Integer, ForeignKey("paper_sims.id"), nullable=False, index=True)
+    symbol = Column(String(20), nullable=False)
+    name = Column(String(100), nullable=False)
+    side = Column(String(4), nullable=False)          # BUY | SELL
+    reason = Column(String(20), nullable=False)       # stop_loss | take_profit | reinvest
+    qty = Column(Float, nullable=False)
+    price = Column(Float, nullable=False)
+    cost_basis = Column(Float, nullable=True)         # 매도 시 평균단가
+    pnl = Column(Float, nullable=True)                # 매도 시 세후 실현손익
+    pnl_pct = Column(Float, nullable=True)
+    latest_price = Column(Float, nullable=True)       # 매도 후/매수 후 변화 추적용 최신가
+    fee = Column(Float, default=0)                    # 매매수수료
+    tax = Column(Float, default=0)                    # 매도 시 증권거래세+농특세
+    note = Column(String(200), nullable=True)
+    traded_at = Column(String(10), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PaperSnapshot(Base):
+    __tablename__ = "paper_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sim_id = Column(Integer, ForeignKey("paper_sims.id"), nullable=False, index=True)
+    date = Column(String(10), nullable=False)
+    sim_value = Column(Float, default=0)    # 모의 방식 총자산(포지션+현금)
+    hold_value = Column(Float, default=0)   # 보유 유지 방식 총자산
+
+    __table_args__ = (UniqueConstraint("sim_id", "date", name="uq_paper_snapshot_sim_date"),)
 
 
 # ─────────────────────────────────────────────
@@ -508,6 +602,48 @@ class ChartDateMemo(Base):
     body = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ─────────────────────────────────────────────
+# 오늘의 토론방 분석 결과 (종목·날짜별, 버튼으로 실행한 결과만 저장)
+# ─────────────────────────────────────────────
+class BoardDigest(Base):
+    __tablename__ = "board_digests"
+    __table_args__ = (UniqueConstraint("symbol", "digest_date", name="uq_board_digest_symbol_date"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    symbol = Column(String(20), nullable=False, index=True)
+    digest_date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD (KST)
+    post_count = Column(Integer, default=0)
+    result_json = Column(Text, nullable=False)  # analyze_day() 결과 JSON
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ─────────────────────────────────────────────
+# 종목 상세정보 문서 (사용자가 등록한 마크다운, 종목당 1건)
+# ─────────────────────────────────────────────
+class StockNote(Base):
+    __tablename__ = "stock_notes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    symbol = Column(String(20), nullable=False, unique=True, index=True)
+    filename = Column(String(255), nullable=True)  # 업로드한 파일명 (직접 작성이면 NULL)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class StockNoteVersion(Base):
+    """덮어쓰거나 삭제하기 전의 종목 상세정보 문서 (되돌리기용)"""
+
+    __tablename__ = "stock_note_versions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    symbol = Column(String(20), nullable=False, index=True)
+    filename = Column(String(255), nullable=True)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 # ─────────────────────────────────────────────
@@ -1453,6 +1589,21 @@ def _migrate_portfolio_trade_columns():
                 pass
 
 
+def _migrate_paper_trade_columns():
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        for ddl in (
+            "ALTER TABLE paper_trades ADD COLUMN fee FLOAT DEFAULT 0",
+            "ALTER TABLE paper_trades ADD COLUMN tax FLOAT DEFAULT 0",
+        ):
+            try:
+                conn.execute(text(ddl))
+                conn.commit()
+            except Exception:
+                pass
+
+
 def _migrate_study_library_columns():
     from sqlalchemy import text
 
@@ -1561,6 +1712,7 @@ def init_db():
     _migrate_target_price_columns()
     _migrate_price_alert_columns()
     _migrate_portfolio_trade_columns()
+    _migrate_paper_trade_columns()
     _migrate_autotrade_broker_column()
     _migrate_tracked_us_stock_columns()
     from core.us_market_report import seed_default_tracked_us_stocks, migrate_add_spacex

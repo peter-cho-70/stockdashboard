@@ -26,6 +26,12 @@ _lock = threading.Lock()
 
 
 def _file_path() -> Path:
+    from config.database import dummy_context
+
+    if dummy_context.get():  # 가림 모드: 실제 받은상자 파일을 열지 않는다
+        from core.privacy_mode import DUMMY_INBOX
+
+        return DUMMY_INBOX
     raw = (get_settings().ledger_inbox_file or "./data/ledger_inbox.json").strip()
     return Path(raw).expanduser()
 

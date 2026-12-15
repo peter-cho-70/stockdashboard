@@ -18,12 +18,18 @@ function networkErrorMessage(err: unknown): string {
   return "요청 실패";
 }
 
+/** 이 탭이 불러온 데이터의 종류(real | dummy). 서버 모드가 바뀌면 새로고침한다. */
+let dataMode: string | null = null;
+
 async function fetchApi<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     const res = await fetch(`${BASE}${path}`, {
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(dataMode ? { "X-Data-Mode": dataMode } : {}) },
       ...init,
     });
+    const mode = res.headers.get("X-Data-Mode");
+    if (mode && dataMode && mode !== dataMode) window.location.reload();
+    else if (mode) dataMode = mode;
     if (!res.ok) {
       const err = await res.text();
       let message = err || `HTTP ${res.status}`;
@@ -302,6 +308,144 @@ export interface JournalGroupStat {
   avg_return: number | null;
 }
 
+export interface PaperConfig {
+  stop_loss_pct: number;
+  stop_loss_ratio: number;
+  take_profit_pct: number;
+  take_profit_ratio: number;
+  breakeven_after_tp: boolean;
+  reinvest: boolean;
+  min_upside_pct: number;
+  max_new_positions: number;
+  max_position_pct: number;
+  cooldown_days: number;
+  slippage_pct: number;
+  fee_rate_pct: number;
+}
+
+export interface PaperSimListItem {
+  id: number;
+  name: string;
+  status: "active" | "closed";
+  started_at: string;
+  sim_return_pct: number | null;
+  hold_return_pct: number | null;
+  diff_pct: number | null;
+  diff_amount: number;
+}
+
+export interface PaperSimSummary extends PaperSimListItem {
+  last_run_at: string | null;
+  last_eval_date: string;
+  config: PaperConfig;
+  start_value: number;
+  cash: number;
+  sim_value: number;
+  hold_value: number;
+  sim_profit_amount: number;
+  hold_profit_amount: number;
+  stats: {
+    sell_count: number; stop_count: number; tp_count: number; buy_count: number;
+    realized_pnl: number; win_rate: number | null;
+    stop_avg_after_pct: number | null; tp_avg_after_pct: number | null;
+    reinvest_avg_return_pct: number | null;
+  };
+  curve: { date: string; sim: number; hold: number }[];
+  positions: {
+    symbol: string; name: string; qty: number; avg_price: number; current_price: number;
+    origin: "holding" | "reinvest" | "discover" | "manual"; entry_date: string; profit_rate: number | null;
+    profit_amount: number; value: number; target_upside_pct: number | null; last_tp_price: number | null;
+    signal: "stop_loss" | "take_profit" | null; stop_price: number; tp_price: number;
+    stop_is_breakeven: boolean; suggested_qty: number | null;
+  }[];
+  baseline: { symbol: string; name: string; qty: number; avg_price: number; start_price: number }[];
+  trades: {
+    id: number; symbol: string; name: string; side: "BUY" | "SELL"; reason: string; reason_label: string;
+    qty: number; price: number; pnl: number | null; pnl_pct: number | null;
+    after_pct: number | null; note: string | null; traded_at: string; fee: number; tax: number;
+  }[];
+  comparison: PaperComparison[];
+}
+
+export interface PaperComparison {
+  symbol: string; name: string;
+  real_qty: number; real_avg_price: number | null; start_qty: number;
+  sim_qty: number; sim_avg_price: number | null; qty_diff: number;
+  bought_qty: number; sold_qty: number;
+  current_price: number | null; real_value: number | null; sim_value: number | null;
+  trades: { id: number; side: "BUY" | "SELL"; reason_label: string; qty: number; price: number; fee: number; tax: number; pnl: number | null; traded_at: string }[];
+}
+
+export interface PaperDiscoverItem {
+  symbol: string; name: string; price: number; change_pct: number | null; score: number;
+  tags: { src: string; label: string; kind: "good" | "info" | "warn" }[];
+  sources: string[]; upside_pct: number | null; avg_target: number | null; target_count: number | null;
+  suggested_qty: number; suggested_amount: number;
+}
+
+export interface PaperDiscoverResponse {
+  items: PaperDiscoverItem[]; counts: Record<string, number>; updated_at: string; notes: string[];
+}
+
+export interface PaperThemeItem {
+  symbol: string; name: string; price: number; direction: "benefit" | "risk" | "mixed"; confidence: number;
+  reason: string; article: { title: string; url: string } | null; held: boolean; cooling: boolean;
+  suggested_qty: number; suggested_amount: number; tags: { src: string; label: string; kind: "good" | "info" | "warn" }[];
+}
+
+export interface PaperThemeResponse {
+  theme: string; summary: string; article_count: number; items: PaperThemeItem[]; updated_at: string;
+}
+
+export interface PaperSearchResponse {
+  results: { symbol: string; name: string; source: string }[]; krx_ready: boolean;
+}
+
+export interface PaperStockDetail {
+  sim_id: number; sim_name: string; status: "active" | "closed"; symbol: string; name: string;
+  current_price: number | null; change_rate: number | null; start_price: number | null;
+  position: {
+    qty: number; avg_price: number; value: number; profit_rate: number | null; profit_amount: number;
+    origin: string; entry_date: string; last_tp_price: number | null;
+  } | null;
+  levels: {
+    avg_price: number; stop_price: number; tp_price: number; stop_is_breakeven: boolean;
+    signal: "stop_loss" | "take_profit" | null; suggested_qty: number | null;
+    stop_gap_pct: number | null; tp_gap_pct: number | null;
+  } | null;
+  comparison: Omit<PaperComparison, "trades">;
+  effect: { sim_total: number; hold_total: number; diff: number; diff_pct: number | null } | null;
+  targets: {
+    avg_target: number; count: number; upside_pct: number | null; meets_reinvest_rule: boolean;
+    items: { source: string; target_price: number; rating: string | null; report_date: string }[];
+  } | null;
+  totals: { bought_qty: number; sold_qty: number; fees: number; taxes: number; realized_pnl: number };
+  trades: {
+    id: number; side: "BUY" | "SELL"; reason: string; reason_label: string; qty: number; price: number;
+    fee: number; tax: number; pnl: number | null; pnl_pct: number | null; after_pct: number | null;
+    note: string | null; traded_at: string;
+  }[];
+}
+
+export interface PaperPreview {
+  symbol: string; name: string; side: "BUY" | "SELL"; qty: number;
+  error: string | null; can_execute: boolean;
+  market_price?: number | null; price_source?: string; fill_price?: number; price_adjusted?: boolean;
+  tick?: number; is_etf?: boolean; slippage_pct?: number; fee_rate_pct?: number;
+  cash_before?: number; cash_after?: number;
+  breakdown?: { amount: number; fee: number; tax: number; total?: number; net?: number };
+  position_before?: { qty: number; avg_price: number | null };
+  position_after?: { qty: number; avg_price: number | null; value: number; profit_rate: number | null; profit_amount: number | null };
+  real_holding?: { qty: number; avg_price: number | null };
+  baseline_qty?: number; real_qty_diff?: number;
+  est_realized_pnl?: number | null; est_realized_pnl_pct?: number | null;
+}
+
+export interface PaperCandidate {
+  symbol: string; name: string; price: number; avg_target: number; upside_pct: number; target_count: number;
+  suggested_amount?: number; suggested_qty?: number;
+}
+
 export interface JournalAnalysis {
   total_count: number;
   win_count: number;
@@ -363,6 +507,47 @@ export interface PortfolioSnapshot {
   total_profit_rate: number;
   total_value: number;
   total_profit: number;
+}
+
+export interface StockNote {
+  symbol: string;
+  filename: string | null;
+  body: string;
+  updated_at: string;
+}
+
+export interface StockNoteResponse {
+  note: StockNote | null;
+  versions: StockNoteVersionInfo[];
+}
+
+export interface StockNoteVersionInfo {
+  id: number;
+  filename: string | null;
+  saved_at: string;
+}
+
+export interface StockReportJob {
+  state: "idle" | "running" | "done" | "error";
+  started_at?: string;
+  error?: string;
+}
+
+export interface BoardDigest {
+  date: string;
+  post_count: number;
+  bull_count?: number;
+  bear_count?: number;
+  keywords?: string[];
+  summary?: {
+    mood?: string;
+    one_line?: string;
+    issues?: string[];
+    bull_points?: string[];
+    bear_points?: string[];
+    caution?: string;
+  } | null;
+  updated_at?: string | null;
 }
 
 export interface ChartDateMemoItem {
@@ -724,6 +909,39 @@ export const api = {
       `/portfolio/trades${qs.toString() ? `?${qs.toString()}` : ""}`,
     );
   },
+  getPaperSims: () =>
+    fetchApi<{ sims: PaperSimListItem[]; default_config: PaperConfig }>("/portfolio/paper"),
+  getPaperSim: (id: number) => fetchApi<PaperSimSummary>(`/portfolio/paper/${id}`),
+  createPaperSim: (body: { name?: string; extra_cash?: number; config?: Partial<PaperConfig> }) =>
+    fetchApi<PaperSimSummary>("/portfolio/paper", { method: "POST", body: JSON.stringify(body) }),
+  runPaperSim: (id: number) =>
+    fetchApi<{ sells: number; buys: number; summary: PaperSimSummary }>(`/portfolio/paper/${id}/run`, { method: "POST" }),
+  closePaperSim: (id: number) =>
+    fetchApi<PaperSimSummary>(`/portfolio/paper/${id}/close`, { method: "POST" }),
+  deletePaperSim: (id: number) =>
+    fetchApi<{ message: string }>(`/portfolio/paper/${id}`, { method: "DELETE" }),
+  getPaperSimCandidates: (id: number) =>
+    fetchApi<{ candidates: PaperCandidate[] }>(`/portfolio/paper/${id}/candidates`),
+  searchPaperStocks: (q: string) =>
+    fetchApi<PaperSearchResponse>(`/portfolio/paper/search?q=${encodeURIComponent(q)}`),
+  getPaperDiscover: (id: number, source = "all", refresh = false) =>
+    fetchApi<PaperDiscoverResponse>(`/portfolio/paper/${id}/discover?source=${source}${refresh ? "&refresh=true" : ""}`),
+  getPaperThemeDiscover: (id: number, theme: string, refresh = false) =>
+    fetchApi<PaperThemeResponse>(`/portfolio/paper/${id}/theme-discover?theme=${encodeURIComponent(theme)}${refresh ? "&refresh=true" : ""}`),
+  getPaperStockDetail: (id: number, symbol: string) =>
+    fetchApi<PaperStockDetail>(`/portfolio/paper/${id}/stocks/${symbol}`),
+  getPaperQuote: (id: number, p: { symbol: string; side: "BUY" | "SELL"; qty?: number; price?: number }) => {
+    const qs = new URLSearchParams({ symbol: p.symbol, side: p.side });
+    if (p.qty) qs.set("qty", String(p.qty));
+    if (p.price) qs.set("price", String(p.price));
+    return fetchApi<PaperPreview>(`/portfolio/paper/${id}/quote?${qs.toString()}`);
+  },
+  sellPaper: (id: number, body: { symbol: string; qty: number; price?: number }) =>
+    fetchApi<PaperSimSummary>(`/portfolio/paper/${id}/sell`, { method: "POST", body: JSON.stringify(body) }),
+  buyPaper: (id: number, body: { symbol: string; qty: number; price?: number; name?: string; upside_pct?: number; tags?: string[] }) =>
+    fetchApi<PaperSimSummary>(`/portfolio/paper/${id}/buy`, { method: "POST", body: JSON.stringify(body) }),
+  getPaperCandidates: (minUpside = 15) =>
+    fetchApi<{ candidates: PaperCandidate[] }>(`/portfolio/paper/candidates?min_upside_pct=${minUpside}`),
   getTradeJournal: (params: {
     side?: "BUY" | "SELL";
     symbol?: string;
@@ -766,6 +984,46 @@ export const api = {
       `/portfolio/stocks/${symbol}/chart-memos`,
       { method: "POST", body: JSON.stringify(body) },
     ),
+  /** 저장된 '오늘의 토론방' 분석 조회 (분석 실행 안 함) */
+  getPrivacy: () => fetchApi<{ enabled: boolean; pin_required: boolean }>("/privacy"),
+
+  setPrivacy: (enabled: boolean, pin?: string) =>
+    fetchApi<{ enabled: boolean; pin_required: boolean }>("/privacy", {
+      method: "POST",
+      body: JSON.stringify({ enabled, pin }),
+    }),
+
+  getStockNote: (symbol: string) =>
+    fetchApi<StockNoteResponse>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note`),
+
+  saveStockNote: (symbol: string, body: string, filename: string | null) =>
+    fetchApi<StockNoteResponse>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note`, {
+      method: "PUT",
+      body: JSON.stringify({ body, filename }),
+    }),
+
+  deleteStockNote: (symbol: string) =>
+    fetchApi<StockNoteResponse>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note`, { method: "DELETE" }),
+
+  getStockNoteVersion: (symbol: string, id: number) =>
+    fetchApi<StockNote>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note/versions/${id}`),
+
+  restoreStockNote: (symbol: string, id: number) =>
+    fetchApi<StockNoteResponse>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note/versions/${id}/restore`, {
+      method: "POST",
+    }),
+
+  getStockReportJob: (symbol: string) =>
+    fetchApi<StockReportJob>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note/generate`),
+
+  generateStockReport: (symbol: string) =>
+    fetchApi<StockReportJob>(`/portfolio/stocks/${encodeURIComponent(symbol)}/note/generate`, { method: "POST" }),
+
+  getBoardDigests: (symbol: string) =>
+    fetchApi<BoardDigest[]>(`/portfolio/stocks/${symbol}/board-digest`),
+  /** 버튼 클릭 시에만: 오늘 토론방 글 수집·AI 분석 */
+  runBoardDigest: (symbol: string) =>
+    fetchApi<BoardDigest>(`/portfolio/stocks/${symbol}/board-digest`, { method: "POST" }),
   deleteChartMemo: (memoId: number) =>
     fetchApi<{ message: string }>(`/portfolio/chart-memos/${memoId}`, { method: "DELETE" }),
   /** 차트 조회용 임시 등록 (qty=0, 보유 목록 제외) */

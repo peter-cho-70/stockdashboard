@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import {
   TrendingUp,
@@ -83,6 +83,16 @@ function SummaryCard({
   );
 }
 
+// 화면을 빠르게 오가도 시세 갱신 요청은 한 번에 하나만 보낸다.
+let priceRefreshInFlight: ReturnType<typeof api.refreshPrices> | null = null;
+
+function refreshPricesOnce() {
+  priceRefreshInFlight ??= api.refreshPrices().finally(() => {
+    priceRefreshInFlight = null;
+  });
+  return priceRefreshInFlight;
+}
+
 export default function DashboardPage() {
   const [summary, setSummary] = useState<PortfolioSummary | null>(null);
   const [history, setHistory] = useState<PortfolioSnapshot[]>([]);
@@ -158,7 +168,7 @@ export default function DashboardPage() {
     setRefreshing(true);
     setRefreshMsg("");
     try {
-      const result = await api.refreshPrices();
+      const result = await refreshPricesOnce();
       setRefreshMsg(result.message);
       await loadCore();
       await loadHistory(chartDays);
@@ -183,7 +193,31 @@ export default function DashboardPage() {
     }
   }
 
+  // 대시보드에 들어오거나, 이미 보고 있는 상태에서 '대시보드' 링크를 다시 누르면 시세 갱신.
+  // 저장된 값은 loadCore가 먼저 보여주고, 갱신이 끝나면 다시 읽는다.
+  const refreshRef = useRef(handleRefreshPrices);
+  useEffect(() => {
+    refreshRef.current = handleRefreshPrices;
+  });
+  useEffect(() => {
+    refreshRef.current();
+    const onClick = (e: MouseEvent) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+      const link = (e.target as Element | null)?.closest?.('a[href="/"]');
+      if (link) refreshRef.current();
+    };
+    document.addEventListener("click", onClick, true);
+    return () => document.removeEventListener("click", onClick, true);
+  }, []);
+
   const unreadCount = alerts.length;
+
+  // 오늘 손익: 보유 종목의 전일 종가 대비 평가금액 변화 (휴장일에는 마지막 거래일 등락)
+  const prevValue = (summary?.stocks ?? []).reduce(
+    (sum, s) => sum + (s.current_value ?? 0) / (1 + s.change_rate / 100), 0,
+  );
+  const todayProfit = (summary?.stocks ?? []).reduce((sum, s) => sum + (s.current_value ?? 0), 0) - prevValue;
+  const todayRate = prevValue > 0 ? (todayProfit / prevValue) * 100 : 0;
 
   const chartLabelFormat = chartDays > 90 ? (d: string) => d.slice(2, 7) : (d: string) => d.slice(5);
 
@@ -307,7 +341,7 @@ export default function DashboardPage() {
 
       {/* 요약 카드 */}
       {summary && summary.stock_count > 0 && (
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
           <SummaryCard
             icon={<Wallet size={18} className="text-blue-500" />}
             label="총 평가금액"
@@ -342,6 +376,32 @@ export default function DashboardPage() {
             label="총 수익률"
             value={`${summary.total_profit_rate >= 0 ? "+" : ""}${summary.total_profit_rate.toFixed(2)}%`}
             highlight={summary.total_profit_rate >= 0 ? "up" : "down"}
+          />
+          <SummaryCard
+            icon={
+              todayProfit >= 0 ? (
+                <TrendingUp size={18} className="text-red-500" />
+              ) : (
+                <TrendingDown size={18} className="text-blue-500" />
+              )
+            }
+            label="오늘 수익금"
+            value={`${todayProfit >= 0 ? "+" : ""}${fmt(Math.round(todayProfit))}`}
+            sub="전일 종가 대비"
+            highlight={todayProfit >= 0 ? "up" : "down"}
+          />
+          <SummaryCard
+            icon={
+              todayProfit >= 0 ? (
+                <ArrowUpRight size={18} className="text-red-500" />
+              ) : (
+                <ArrowDownRight size={18} className="text-blue-500" />
+              )
+            }
+            label="오늘 수익률"
+            value={`${todayRate >= 0 ? "+" : ""}${todayRate.toFixed(2)}%`}
+            sub="전일 종가 대비"
+            highlight={todayRate >= 0 ? "up" : "down"}
           />
         </div>
       )}

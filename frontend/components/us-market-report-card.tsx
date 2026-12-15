@@ -610,8 +610,9 @@ export function UsMarketReportCard({
         await applyReport(picked, { refreshNews: false });
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "리포트 로드 실패");
+      // cacheOnly에서는 서버 조회가 실패해도 저장본을 계속 보여준다
       if (!cacheOnly) {
+        setError(e instanceof Error ? e.message : "리포트 로드 실패");
         setReport(null);
         setDisplaySnapshot(null);
       }
@@ -620,10 +621,11 @@ export function UsMarketReportCard({
     }
   }, [applyReport, applyCachedReport, cacheOnly]);
 
+  // cacheOnly도 서버에 저장된 리포트는 읽는다(AI 호출·기사 갱신만 하지 않음).
+  // 그래야 08:05에 자동 생성된 리포트가 버튼을 누르지 않아도 보인다.
   useEffect(() => {
-    if (cacheOnly) return;
     load();
-  }, [cacheOnly, load]);
+  }, [load]);
 
   async function handleGenerate(force = false) {
     setGenerating(true);

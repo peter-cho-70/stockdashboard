@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Suspense, useEffect, useState } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { PrivacyToggle } from "@/components/privacy-toggle";
 import { DemoBanner } from "@/components/demo-banner";
 import {
   type HubId,
@@ -86,7 +87,8 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             })}
           </div>
 
-          <div className="ml-auto shrink-0">
+          <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+            <PrivacyToggle />
             <ThemeToggle />
           </div>
         </div>
@@ -138,7 +140,8 @@ function AppShellFallback({ children }: { children: React.ReactNode }) {
               </Link>
             ))}
           </div>
-          <div className="ml-auto shrink-0">
+          <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+            <PrivacyToggle />
             <ThemeToggle />
           </div>
         </div>

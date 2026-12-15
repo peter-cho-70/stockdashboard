@@ -11,6 +11,7 @@ const stockMenuGroups = [
       { href: "/portfolio", label: "종목 현황" },
       { href: "/portfolio/trades", label: "체결내역" },
       { href: "/portfolio/journal", label: "매매습관" },
+      { href: "/portfolio/paper", label: "모의투자" },
       { href: "/chart", label: "차트 분석" },
       { href: "/groups", label: "종목 그룹" },
       { href: "/etf", label: "ETF" },

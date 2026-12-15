@@ -160,6 +160,15 @@ def _fetch_quote_tables(symbol: str) -> dict[str, str]:
     return rows
 
 
+def _optional_table(fetch, symbol: str) -> dict[str, str]:
+    """PC 종목 페이지 표는 보조 정보 — 실패해도(네이버 개편 302 등) 나머지 API 데이터는 반환한다."""
+    try:
+        return fetch(symbol)
+    except Exception as e:
+        logger.warning("네이버 PC 종목표 수집 실패 %s: %s", symbol, e)
+        return {}
+
+
 def _table_to_list(table: dict[str, str]) -> list[dict[str, str]]:
     return [{"label": k, "value": v} for k, v in table.items()]
 
@@ -518,8 +527,8 @@ def fetch_stock_basics(symbol: str, *, use_cache: bool = True) -> dict[str, Any]
 
     integration = _fetch_naver_integration(symbol)
     basic = _fetch_naver_basic(symbol)
-    table = _fetch_investment_table(symbol)
-    quote_table = _fetch_quote_tables(symbol)
+    table = _optional_table(_fetch_investment_table, symbol)
+    quote_table = _optional_table(_fetch_quote_tables, symbol)
     finance_annual = _fetch_finance_table(symbol, "annual")
     finance_quarter = _fetch_finance_table(symbol, "quarter")
     coinfo_text = _fetch_company_overview(symbol)

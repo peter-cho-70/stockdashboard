@@ -53,6 +53,12 @@ async def job_domestic_market_close():
             # pykrx가 전 종목 빈 결과 → 공휴일(비거래일) 가능성 — 그날 날짜로
             # 전일 종가를 복제한 스냅샷이 쌓이는 것을 막는다.
             logger.info("ℹ️ 시세 갱신 0건(휴장일 추정) — 일일 스냅샷 저장 생략")
+        try:
+            from core.paper_trading import run_all_active
+
+            logger.info("✅ 모의투자 평가: %s", run_all_active(db))
+        except Exception as e:
+            logger.warning("⚠️ 모의투자 평가 실패: %s", e)
         logger.info("✅ 국내 장 마감 동기화 완료")
     except Exception as e:
         logger.error("❌ 국내 장 마감 동기화 실패: %s", e)
@@ -122,9 +128,15 @@ async def job_us_morning_report():
     logger.info("⏰ [스케줄] 미국 증시 아침 리포트 생성 (08:05)")
     db = SessionLocal()
     try:
-        from core.us_market_report import generate_us_morning_report
+        from config.database import UsMarketReport
+        from core.us_market_report import _kst_today, generate_us_morning_report
 
-        report = generate_us_morning_report(db)
+        today = _kst_today()
+        row = db.query(UsMarketReport).filter(UsMarketReport.report_date == today).first()
+        # 미국 장 마감(한국 06시) 전에 만든 리포트는 장중 시세이므로 마감분으로 다시 만든다
+        close_utc = datetime.strptime(today, "%Y-%m-%d") - timedelta(hours=3)
+        stale = bool(row and row.generated_at and row.generated_at.replace(tzinfo=None) < close_utc)
+        report = generate_us_morning_report(db, report_date=today, force=stale)
         logger.info("✅ 미국 아침 리포트: %s status=%s", report.get("report_date"), report.get("status"))
     except Exception as e:
         logger.error("❌ 미국 아침 리포트 생성 실패: %s", e)
@@ -140,7 +152,7 @@ async def job_pre_domestic_open():
         from core.us_market_report import _kst_today, generate_us_morning_report, get_report
 
         today = _kst_today()
-        if not get_report(db, today):
+        if (get_report(db, today) or {}).get("status") != "ready":
             try:
                 generate_us_morning_report(db, report_date=today)
                 logger.info("📰 [오전] 미국 리포트 백업 생성 완료")
@@ -398,6 +410,28 @@ async def job_generate_daily_digest():
         db.close()
 
 
+async def job_board_digest_daily():
+    """[평일 18:00 KST] 오늘 많이 오른 국내 종목 순으로 주주방 토론 분석 (종목 사이 간격을 두고 순차 실행)"""
+    import asyncio
+
+    logger.info("⏰ [스케줄] 토론방 일일 분석 시작 (18:00)")
+
+    def _run():
+        db = SessionLocal()
+        try:
+            from core.board_digest import run_daily_digests
+
+            return run_daily_digests(db)
+        finally:
+            db.close()
+
+    try:
+        res = await asyncio.to_thread(_run)
+        logger.info("✅ 토론방 일일 분석 완료: %d종목", len(res))
+    except Exception as e:
+        logger.error("❌ 토론방 일일 분석 실패: %s", e)
+
+
 def create_scheduler() -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
 
@@ -413,6 +447,8 @@ def create_scheduler() -> AsyncIOScheduler:
         CronTrigger(hour=8, minute=5, day_of_week="mon-fri", timezone="Asia/Seoul"),
         id="us_morning_report",
         name="미국 증시 아침 리포트",
+        misfire_grace_time=6 * 3600,  # 08:05에 Mac이 잠자고 있었으면 깨어난 뒤 실행
+        coalesce=True,
         replace_existing=True,
     )
     scheduler.add_job(
@@ -483,6 +519,13 @@ def create_scheduler() -> AsyncIOScheduler:
         CronTrigger(hour=16, minute=0, timezone="Asia/Seoul"),
         id="validate_theses",
         name="투자 가설 검증",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        job_board_digest_daily,
+        CronTrigger(hour=18, minute=0, day_of_week="mon-fri", timezone="Asia/Seoul"),
+        id="board_digest_daily",
+        name="토론방 일일 분석",
         replace_existing=True,
     )
     scheduler.add_job(

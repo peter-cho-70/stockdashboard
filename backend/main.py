@@ -11,6 +11,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.database import init_db
+from api.routes_privacy import privacy_router
+from core import privacy_mode
+from core.privacy_mode import PrivacyMiddleware
 from core.demo_mode import ensure_demo_anchor_stocks, is_demo_mode
 from config.settings import get_settings
 from api.routes import router
@@ -34,6 +37,7 @@ from api.routes_autotrade import autotrade_router
 from api.routes_etf import etf_router
 from api.routes_portfolio import portfolio_router
 from api.routes_trade_journal import trade_journal_router
+from api.routes_paper import paper_router
 from scheduler.jobs import create_scheduler
 
 # 로깅 설정
@@ -54,6 +58,8 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 StockMind 시작 중... (serverless=%s)", SERVERLESS)
 
     init_db()
+    if privacy_mode.is_on():
+        privacy_mode.build_dummy_db()  # 코드 갱신으로 스키마가 바뀌었을 수 있어 새로 만든다
     if not SERVERLESS:
         from core.db_backup import maybe_auto_backup_on_startup
 
@@ -113,6 +119,9 @@ _frontend_url = _os.environ.get("FRONTEND_URL")
 if _frontend_url:
     _cors_origins.append(_frontend_url)
 
+# CORS보다 먼저 추가해야 CORS가 바깥에서 감싼다
+app.add_middleware(PrivacyMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -120,6 +129,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Data-Mode"],
 )
 
 # 라우터 등록
@@ -144,6 +154,8 @@ app.include_router(autotrade_router, prefix="/api")
 app.include_router(etf_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(trade_journal_router, prefix="/api")
+app.include_router(paper_router, prefix="/api")
+app.include_router(privacy_router, prefix="/api")
 
 
 @app.get("/")

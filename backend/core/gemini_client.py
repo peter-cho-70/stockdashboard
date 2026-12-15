@@ -17,6 +17,10 @@ from google.genai import types
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
+# 설정 모델이 과부하(503 등)일 때 순서대로 대신 호출하는 모델
+FALLBACK_MODELS = ("gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+TRANSIENT_ERRORS = ("503", "UNAVAILABLE", "500 INTERNAL", "504", "DEADLINE_EXCEEDED", "timed out")
+REQUEST_TIMEOUT_MS = 180_000
 CACHE_DIR = Path(__file__).resolve().parent.parent / "data"
 CACHE_FILE = CACHE_DIR / "gemini_prompt_cache.json"
 # Google cached content requires ~1024+ tokens; our static prompts are smaller.
@@ -77,11 +81,15 @@ class GeminiClient:
         self._client: Optional[genai.Client] = None
 
         self._cache_disabled_reason: Optional[str] = None
+        self.last_model: Optional[str] = None  # 마지막으로 응답에 성공한 모델
 
         if api_key:
             api_key = api_key.strip()
             try:
-                self._client = genai.Client(api_key=api_key)
+                self._client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
+                )
                 prefix = "AQ." if api_key.startswith("AQ.") else "AIzaSy" if api_key.startswith("AIza") else api_key[:4]
                 self._log("info", f"🔑 Gemini 키 로드 ({prefix}..., {len(api_key)}자)")
             except Exception as e:
@@ -209,6 +217,28 @@ class GeminiClient:
             return parsed
         return False
 
+    def _generate(self, model: str, contents, config, *, uncached_contents=None):
+        """generate_content + 일시 장애 시 대체 모델 전환."""
+        candidates = [model] + [m for m in FALLBACK_MODELS if m != model]
+        first_error: Optional[Exception] = None
+        for i, name in enumerate(candidates):
+            try:
+                resp = self._client.models.generate_content(model=name, contents=contents, config=config)
+                self.last_model = name
+                return resp
+            except Exception as e:
+                transient = any(t in str(e) for t in TRANSIENT_ERRORS)
+                if i == 0:
+                    if not transient:
+                        raise
+                    first_error = e
+                self._log("warn", f"⚠️ Gemini {name} 사용 불가: {str(e)[:100]}")
+                if i == 0 and config.cached_content:
+                    # 프롬프트 캐시는 모델 전용이므로 전체 프롬프트로 바꿔 보낸다
+                    config.cached_content = None
+                    contents = uncached_contents
+        raise first_error
+
     def generate_text(
         self,
         contents: str,
@@ -237,10 +267,9 @@ class GeminiClient:
                 if cached_name:
                     config.cached_content = cached_name
 
-                resp = self._client.models.generate_content(
-                    model=use_model,
-                    contents=dynamic if cached_name else (f"{cache_static}\n\n{dynamic}" if cache_static else dynamic),
-                    config=config,
+                full = f"{cache_static}\n\n{dynamic}" if cache_static else dynamic
+                resp = self._generate(
+                    use_model, dynamic if cached_name else full, config, uncached_contents=full
                 )
                 text = resp.text or ""
                 if text.strip():
@@ -297,10 +326,9 @@ class GeminiClient:
                 if cached_name:
                     config.cached_content = cached_name
 
-                resp = self._client.models.generate_content(
-                    model=use_model,
-                    contents=dynamic if cached_name else (f"{cache_static}\n\n{dynamic}" if cache_static else dynamic),
-                    config=config,
+                full = f"{cache_static}\n\n{dynamic}" if cache_static else dynamic
+                resp = self._generate(
+                    use_model, dynamic if cached_name else full, config, uncached_contents=full
                 )
                 raw = resp.text or ""
                 finish = getattr(resp, "candidates", None)
@@ -374,9 +402,7 @@ class GeminiClient:
                 if system_instruction:
                     config.system_instruction = system_instruction
 
-                resp = self._client.models.generate_content(
-                    model=use_model, contents=parts, config=config
-                )
+                resp = self._generate(use_model, parts, config)
                 raw = resp.text or ""
                 result = _extract_json(raw)
                 if result:
@@ -436,9 +462,7 @@ class GeminiClient:
                 if system_instruction:
                     config.system_instruction = system_instruction
 
-                resp = self._client.models.generate_content(
-                    model=use_model, contents=parts, config=config
-                )
+                resp = self._generate(use_model, parts, config)
                 raw = resp.text or ""
                 result = _extract_json(raw)
                 if result:

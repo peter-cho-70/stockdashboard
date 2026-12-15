@@ -59,6 +59,7 @@ import {
   type BuyScoreResult,
   type VolatilityResult,
   type ChartDateMemoItem,
+  type BoardDigest,
   type WatchlistItem,
   type PriceTarget,
   type PriceTargetSearchArticle,
@@ -97,6 +98,7 @@ import {
 import { ChartAnalysisPanel } from "@/components/chart-analysis-panel";
 import { HoldingsAnalysisPanel } from "@/components/holdings-analysis-panel";
 import { TargetPriceSummaryPanel } from "@/components/chart/target-price-summary-panel";
+import { StockNoteCard } from "@/components/chart/stock-note-card";
 import { ensureStockForChart } from "@/lib/ensureStock";
 import { isTargetShownOnChart, pickAllChartTargets, targetEffectiveDate } from "@/lib/priceTargetUtils";
 
@@ -1297,6 +1299,110 @@ function PriceEventsPanel({
           </div>
         );
       })}
+    </div>
+  );
+}
+
+function BoardDigestCard({ symbol }: { symbol: string }) {
+  const [digests, setDigests] = useState<BoardDigest[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const supported = /^[0-9A-Z]{6}$/.test(symbol);
+
+  useEffect(() => {
+    setError("");
+    if (!symbol || !supported) {
+      setDigests([]);
+      return;
+    }
+    let alive = true;
+    api.getBoardDigests(symbol).then((d) => alive && setDigests(d)).catch(() => alive && setDigests([]));
+    return () => {
+      alive = false;
+    };
+  }, [symbol, supported]);
+
+  async function run() {
+    setBusy(true);
+    setError("");
+    try {
+      const d = await api.runBoardDigest(symbol);
+      setDigests((prev) => [d, ...prev.filter((x) => x.date !== d.date)]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "토론방 분석 실패");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const moodColor = (m?: string) =>
+    m === "낙관" ? "text-red-600" : m === "비관" ? "text-blue-600" : "text-neutral-500";
+
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] overflow-hidden">
+      <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-3">
+        <div>
+          <h2 className="text-sm font-semibold text-neutral-700 dark:text-neutral-300">오늘의 토론방</h2>
+          <p className="mt-0.5 text-xs text-neutral-400">
+            버튼을 누를 때만 ego lite 브라우저로 오늘 네이버 종목토론방 주주글을 가져와 Claude가 분위기·쟁점을 요약합니다 (커뮤니티 글은 추측·홍보가 섞여 참고용)
+          </p>
+        </div>
+        {supported && (
+          <button
+            type="button"
+            onClick={run}
+            disabled={busy}
+            className="shrink-0 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+          >
+            {busy ? "분석 중... (최대 1~2분)" : "💬 오늘 토론 분석"}
+          </button>
+        )}
+      </div>
+      <div className="p-4 space-y-3">
+        {!supported && <p className="text-xs text-neutral-400">국내 종목(6자리 코드)만 지원합니다.</p>}
+        {error && <p className="text-xs text-red-500">{error}</p>}
+        {supported && digests.length === 0 && !busy && (
+          <p className="text-xs text-neutral-400">저장된 분석이 없습니다. 버튼을 눌러 오늘 토론방을 분석하세요.</p>
+        )}
+        {digests.map((d) => (
+          <div key={d.date} className="rounded-lg border border-[var(--border-subtle)] p-3 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="font-bold text-sky-700 dark:text-sky-400">{d.date}</span>
+              <span className="text-neutral-500">
+                글 {d.post_count}건 · 낙관어 {d.bull_count ?? 0} / 비관어 {d.bear_count ?? 0}
+              </span>
+              {d.summary?.mood && <span className={`font-semibold ${moodColor(d.summary.mood)}`}>{d.summary.mood}</span>}
+              {d.updated_at && (
+                <span className="text-neutral-400">{new Date(d.updated_at).toLocaleString("ko-KR")} 분석</span>
+              )}
+            </div>
+            {d.summary ? (
+              <>
+                {d.summary.one_line && <p className="font-medium text-neutral-700 dark:text-neutral-300">{d.summary.one_line}</p>}
+                {!!d.summary.issues?.length && (
+                  <ul className="list-disc pl-4 text-neutral-600 dark:text-neutral-400 space-y-0.5">
+                    {d.summary.issues.map((x, i) => <li key={i}>{x}</li>)}
+                  </ul>
+                )}
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {!!d.summary.bull_points?.length && (
+                    <div><p className="font-semibold text-red-600">낙관 논거</p>
+                      <ul className="list-disc pl-4 text-neutral-600 dark:text-neutral-400">{d.summary.bull_points.map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                  )}
+                  {!!d.summary.bear_points?.length && (
+                    <div><p className="font-semibold text-blue-600">비관 논거</p>
+                      <ul className="list-disc pl-4 text-neutral-600 dark:text-neutral-400">{d.summary.bear_points.map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                  )}
+                </div>
+                {d.summary.caution && <p className="text-amber-600">⚠ {d.summary.caution}</p>}
+              </>
+            ) : (
+              <p className="text-neutral-400">AI 요약 없음 (AI 서버 일시 장애) — 통계·키워드만 표시</p>
+            )}
+            {!!d.keywords?.length && <p className="text-neutral-400">키워드: {d.keywords.join(", ")}</p>}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -2890,6 +2996,10 @@ function ChartContent() {
           );
         })()}
       </div>
+
+      {selectedSymbol && <StockNoteCard key={selectedSymbol} symbol={selectedSymbol} />}
+
+      <BoardDigestCard symbol={selectedSymbol} />
 
       {/* 날짜 메모 */}
       <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] overflow-hidden">

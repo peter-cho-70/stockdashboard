@@ -12,8 +12,9 @@ from datetime import datetime, date, timedelta
 
 from config.database import (
     get_db, Stock, AlertHistory, IntelContent, StockIssue, PortfolioSnapshot,
-    RealizedGain, PortfolioTrade, ChartDateMemo, TradeWhatIf,
+    RealizedGain, PortfolioTrade, ChartDateMemo, BoardDigest, TradeWhatIf, StockNote, StockNoteVersion,
 )
+from core.stock_report import archive_note, job_status, save_note, start_report
 from core.trade_what_if import create_what_if, evaluate_what_if, list_recent_trades, resolve_price
 from core.datetime_kst import format_kst_label, format_utc_iso
 from core.portfolio_positions import (
@@ -698,6 +699,168 @@ def create_chart_memo(symbol: str, body: ChartDateMemoBody, db: Session = Depend
     db.commit()
     db.refresh(memo)
     return {"message": "메모 추가됨", "memo": _memo_dict(memo)}
+
+
+_STOCK_NOTE_MAX_CHARS = 200_000
+
+
+class StockNoteBody(BaseModel):
+    body: str
+    filename: Optional[str] = None
+
+
+def _note_dict(row) -> dict:
+    return {
+        "symbol": row.symbol,
+        "filename": row.filename,
+        "body": row.body,
+        "updated_at": format_utc_iso(row.updated_at),
+    }
+
+
+def _get_version(db: Session, symbol: str, version_id: int):
+    row = (
+        db.query(StockNoteVersion)
+        .filter(StockNoteVersion.symbol == symbol, StockNoteVersion.id == version_id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="해당 버전이 없습니다.")
+    return row
+
+
+def _note_response(db: Session, symbol: str) -> dict:
+    row = db.query(StockNote).filter(StockNote.symbol == symbol).first()
+    versions = (
+        db.query(StockNoteVersion.id, StockNoteVersion.filename, StockNoteVersion.created_at)
+        .filter(StockNoteVersion.symbol == symbol)
+        .order_by(StockNoteVersion.created_at.desc(), StockNoteVersion.id.desc())
+        .all()
+    )
+    return {
+        "note": _note_dict(row) if row else None,
+        "versions": [
+            {"id": v.id, "filename": v.filename, "saved_at": format_utc_iso(v.created_at)} for v in versions
+        ],
+    }
+
+
+@router.get("/portfolio/stocks/{symbol}/note")
+def get_stock_note(symbol: str, db: Session = Depends(get_db)):
+    """등록된 종목 상세정보 문서. 없으면 note=null"""
+    return _note_response(db, symbol)
+
+
+@router.put("/portfolio/stocks/{symbol}/note")
+def save_stock_note(symbol: str, payload: StockNoteBody, db: Session = Depends(get_db)):
+    """종목 상세정보 문서 등록·갱신 (종목당 1건, 이전 문서는 버전으로 보관)"""
+    text = payload.body.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="내용이 비어 있습니다.")
+    if len(text) > _STOCK_NOTE_MAX_CHARS:
+        raise HTTPException(status_code=400, detail="문서가 너무 큽니다 (최대 20만 자).")
+    save_note(db, symbol, text, (payload.filename or "").strip()[:255] or None)
+    return _note_response(db, symbol)
+
+
+@router.delete("/portfolio/stocks/{symbol}/note")
+def delete_stock_note(symbol: str, db: Session = Depends(get_db)):
+    """현재 문서 삭제 (버전으로 보관되어 다시 볼 수 있다)"""
+    row = db.query(StockNote).filter(StockNote.symbol == symbol).first()
+    if row:
+        archive_note(db, row)
+        db.delete(row)
+        db.commit()
+    return _note_response(db, symbol)
+
+
+@router.get("/portfolio/stocks/{symbol}/note/versions/{version_id}")
+def get_stock_note_version(symbol: str, version_id: int, db: Session = Depends(get_db)):
+    v = _get_version(db, symbol, version_id)
+    return {"symbol": symbol, "filename": v.filename, "body": v.body, "updated_at": format_utc_iso(v.created_at)}
+
+
+@router.post("/portfolio/stocks/{symbol}/note/versions/{version_id}/restore")
+def restore_stock_note(symbol: str, version_id: int, db: Session = Depends(get_db)):
+    """선택한 이전 버전을 현재 문서로 (지금 문서는 버전으로 보관)"""
+    v = _get_version(db, symbol, version_id)
+    body, filename = v.body, v.filename
+    db.delete(v)
+    save_note(db, symbol, body, filename)
+    return _note_response(db, symbol)
+
+
+@router.get("/portfolio/stocks/{symbol}/note/generate")
+def get_stock_report_status(symbol: str):
+    return job_status(symbol)
+
+
+@router.post("/portfolio/stocks/{symbol}/note/generate")
+def generate_stock_report(symbol: str, db: Session = Depends(get_db)):
+    """Claude(웹 검색)로 최신 분석 보고서를 만들어 자동 등록 (백그라운드, 수 분 소요)"""
+    stock = db.query(Stock).filter(Stock.symbol == symbol).first()
+    if not stock:
+        raise HTTPException(status_code=404, detail=f"종목 없음: {symbol}")
+    try:
+        return start_report(symbol, stock.name)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
+def _digest_dict(row) -> dict:
+    import json as _json
+
+    d = _json.loads(row.result_json)
+    d["updated_at"] = format_utc_iso(row.updated_at)
+    return d
+
+
+@router.get("/portfolio/stocks/{symbol}/board-digest")
+def get_board_digest(symbol: str, db: Session = Depends(get_db)):
+    """저장된 '오늘의 토론방' 분석 목록(최근 7건). 조회만 하며 분석은 실행하지 않는다."""
+    rows = (
+        db.query(BoardDigest)
+        .filter(BoardDigest.symbol == symbol)
+        .order_by(BoardDigest.digest_date.desc())
+        .limit(7)
+        .all()
+    )
+    return [_digest_dict(r) for r in rows]
+
+
+@router.post("/portfolio/stocks/{symbol}/board-digest")
+def run_board_digest(symbol: str, db: Session = Depends(get_db)):
+    """버튼 클릭 시에만 실행: 오늘(KST) 네이버 종목토론방 글을 수집·분석해 저장"""
+    import json as _json
+
+    from core.board_digest import analyze_day, is_kr_code
+    from core.datetime_kst import kst_today_str
+
+    stock = get_stock_by_symbol(db, symbol)
+    if not stock:
+        raise HTTPException(status_code=404, detail=f"종목 없음: {symbol}")
+    if not is_kr_code(symbol):
+        raise HTTPException(status_code=400, detail="국내 종목(6자리 코드)만 지원합니다.")
+    day = kst_today_str()
+    try:
+        result = analyze_day(symbol, day, getattr(stock, "name", "") or "")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"토론방 수집 실패: {e}")
+
+    row = (
+        db.query(BoardDigest)
+        .filter(BoardDigest.symbol == symbol, BoardDigest.digest_date == day)
+        .first()
+    )
+    payload = _json.dumps(result, ensure_ascii=False)
+    if row:
+        row.result_json, row.post_count, row.updated_at = payload, result["post_count"], datetime.utcnow()
+    else:
+        row = BoardDigest(symbol=symbol, digest_date=day, post_count=result["post_count"], result_json=payload)
+        db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _digest_dict(row)
 
 
 @router.delete("/portfolio/chart-memos/{memo_id}")

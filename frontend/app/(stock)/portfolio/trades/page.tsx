@@ -87,6 +87,14 @@ function fmt(n: number) {
   return Math.round(n).toLocaleString("ko-KR");
 }
 
+function signed(n: number) {
+  return `${n >= 0 ? "+" : ""}${fmt(n)}`;
+}
+
+function signedPct(n: number) {
+  return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+}
+
 function monthKey(dateStr: string) {
   return dateStr.slice(0, 7); // YYYY-MM
 }
@@ -155,10 +163,26 @@ interface SymbolBuyAgg {
   buyAmount: number;
   leverageLinks: LeverageLink[];
   leverageAmount: number;
+  sellQty: number;
+  realizedPnl: number;
+  soldCost: number;
+  /** 원가를 알 수 없어 실현손익에서 빠진 매도가 있음 */
+  pnlMissing: boolean;
+  pnlEstimated: boolean;
+  /** 조회 기간 매수분 중 아직 팔지 않은 수량과 그 원가 */
+  openQty: number;
+  openCost: number;
+}
+
+/** 현재가가 필요 없거나 있으면 기간 손익을, 아니면 null을 돌려준다. */
+function periodPnl(row: SymbolBuyAgg, currentPrice: number | undefined) {
+  if (row.openQty > 0 && currentPrice == null) return null;
+  const unrealized = row.openQty > 0 ? currentPrice! * row.openQty - row.openCost : 0;
+  return { unrealized, total: row.realizedPnl + unrealized, cost: row.soldCost + row.openCost };
 }
 
 function buildSymbolBuyAgg(
-  buyTrades: AllTradeItem[],
+  trades: AllTradeItem[],
   liabilities: Liability[],
 ): SymbolBuyAgg[] {
   const investmentLoans = liabilities.filter(
@@ -169,7 +193,11 @@ function buildSymbolBuyAgg(
     SymbolBuyAgg & { leverageByLoan: Map<string, LeverageLink> }
   >();
 
-  for (const t of buyTrades) {
+  // 날짜순(같은 날은 매수 먼저)으로 재생해, 매도 수량은 기간 매수분에서 먼저 차감한다.
+  const ordered = [...trades].sort(
+    (a, b) => a.traded_at.localeCompare(b.traded_at) || (a.side === b.side ? a.id - b.id : a.side === "BUY" ? -1 : 1),
+  );
+  for (const t of ordered) {
     if (!map.has(t.symbol)) {
       map.set(t.symbol, {
         symbol: t.symbol,
@@ -181,10 +209,35 @@ function buildSymbolBuyAgg(
         buyAmount: 0,
         leverageLinks: [],
         leverageAmount: 0,
+        sellQty: 0,
+        realizedPnl: 0,
+        soldCost: 0,
+        pnlMissing: false,
+        pnlEstimated: false,
+        openQty: 0,
+        openCost: 0,
         leverageByLoan: new Map(),
       });
     }
     const row = map.get(t.symbol)!;
+    if (t.side === "SELL") {
+      row.sellQty += t.qty;
+      if (t.realized_pnl != null) {
+        row.realizedPnl += t.realized_pnl;
+        row.soldCost += (t.realized_avg_price ?? 0) * t.qty;
+      } else {
+        row.pnlMissing = true;
+      }
+      row.pnlEstimated ||= Boolean(t.realized_pnl_estimated);
+      const matched = Math.min(row.openQty, t.qty);
+      if (matched > 0) {
+        row.openCost -= (row.openCost / row.openQty) * matched;
+        row.openQty -= matched;
+      }
+      continue;
+    }
+    row.openQty += t.qty;
+    row.openCost += t.amount;
     row.buyCount += 1;
     row.buyQty += t.qty;
     row.buyAmount += t.amount;
@@ -217,8 +270,7 @@ function buildSymbolBuyAgg(
       ...row,
       avgPrice: row.buyQty > 0 ? row.buyAmount / row.buyQty : 0,
       leverageLinks: [...leverageByLoan.values()].sort((a, b) => b.amount - a.amount),
-    }))
-    .filter((row) => row.buyCount > 0);
+    }));
 }
 
 // ─── 레버리지 투자 분석 패널 ─────────────────────────────────────────────
@@ -489,20 +541,16 @@ export default function TradesPage() {
     return [...map.values()].sort((a, b) => a.month.localeCompare(b.month));
   }, [displayedTrades]);
 
-  // ── 종목별 매수 집계 ──
-  const buyTrades = useMemo(
-    () => trades.filter((t) => t.side === "BUY"),
-    [trades],
-  );
+  // ── 종목별 집계 (매수 + 매도) ──
 
   const bySymbol = useMemo(() => {
-    const list = buildSymbolBuyAgg(buyTrades, liabilities);
+    const list = buildSymbolBuyAgg(trades, liabilities);
     list.sort((a, b) => {
       if (symbolSort === "qty") return b.buyQty - a.buyQty;
       return b.buyAmount - a.buyAmount;
     });
     return list;
-  }, [buyTrades, liabilities, symbolSort]);
+  }, [trades, liabilities, symbolSort]);
 
   // bySymbol은 liabilities·정렬 순서가 바뀔 때마다 새 배열 참조가 되므로, 실제
   // 종목 구성이 그대로인데도 아래 현재가 조회 effect가 재실행되어 진행 중이던
@@ -520,7 +568,7 @@ export default function TradesPage() {
     if (symbols.length === 0) return;
     symbols.forEach((s) => attemptedPriceSymbols.current.add(s));
 
-    let cancelled = false;
+    // 결과는 종목별로 병합하므로 그사이 기간이 바뀌어도 버리지 않는다.
     (async () => {
       const found: Record<string, number> = {};
 
@@ -545,14 +593,10 @@ export default function TradesPage() {
         });
       }
 
-      if (!cancelled && Object.keys(found).length > 0) {
+      if (Object.keys(found).length > 0) {
         setCurrentPrices((prev) => ({ ...prev, ...found }));
       }
     })();
-
-    return () => {
-      cancelled = true;
-    };
   }, [bySymbolKey]);
 
   const symbolBuySummary = useMemo(() => {
@@ -568,13 +612,29 @@ export default function TradesPage() {
       }
     }
     const leverageLoans = [...loanTotals.values()].sort((a, b) => b.amount - a.amount);
+    // 기간 손익을 계산할 수 있는 종목만 합산 (금액·수익률의 분모를 맞춘다)
+    let realized = 0, unrealized = 0, cost = 0, unpricedCount = 0, missing = false;
+    for (const row of bySymbol) {
+      const pnl = periodPnl(row, currentPrices[row.symbol]);
+      if (!pnl) { unpricedCount += 1; continue; }
+      realized += row.realizedPnl;
+      unrealized += pnl.unrealized;
+      cost += pnl.cost;
+      missing ||= row.pnlMissing;
+    }
     return {
       totalBuyAmount,
+      realized,
+      unrealized,
+      total: realized + unrealized,
+      totalRate: cost > 0 ? ((realized + unrealized) / cost) * 100 : null,
+      unpricedCount,
+      missing,
       totalLeverageAmount,
       leverageSymbolCount: leverageRows.length,
       leverageLoans,
     };
-  }, [bySymbol]);
+  }, [bySymbol, currentPrices]);
 
   return (
     <div className="space-y-6">
@@ -773,6 +833,24 @@ export default function TradesPage() {
                   전체 매수금액{" "}
                   <strong className="text-red-600 dark:text-red-400 tabular-nums">{fmt(symbolBuySummary.totalBuyAmount)}</strong>
                 </span>
+                {side !== "ALL" ? (
+                  <span className="text-xs text-amber-600 dark:text-amber-400">
+                    기간 손익은 매수·매도 필터가 ‘전체’일 때 표시됩니다
+                  </span>
+                ) : (
+                  <span className="text-xs text-neutral-500">
+                    {period === "CUSTOM" ? "기간" : periodLabel(period)} 손익{" "}
+                    <strong className={`text-sm tabular-nums ${krChangeClass(symbolBuySummary.total)}`}>
+                      {signed(symbolBuySummary.total)}
+                      {symbolBuySummary.totalRate != null && ` (${signedPct(symbolBuySummary.totalRate)})`}
+                    </strong>
+                    <span className="text-neutral-400">
+                      {" "}= 실현 {signed(symbolBuySummary.realized)} · 평가 {signed(symbolBuySummary.unrealized)}
+                      {symbolBuySummary.unpricedCount > 0 && ` · 현재가 없는 ${symbolBuySummary.unpricedCount}종목 제외`}
+                      {symbolBuySummary.missing && " · 원가 없는 매도 제외"}
+                    </span>
+                  </span>
+                )}
                 {symbolBuySummary.totalLeverageAmount > 0 ? (
                   <span className="text-xs text-emerald-700 dark:text-emerald-400">
                     레버리지 연결{" "}
@@ -807,19 +885,23 @@ export default function TradesPage() {
                     <th className="px-4 py-2 text-right font-medium">비용 (KIS)</th>
                     <th className="px-4 py-2 text-left font-medium">레버리지 연결</th>
                     <th className="px-4 py-2 text-right font-medium">매수금액</th>
+                    <th className="px-4 py-2 text-right font-medium">실현손익 (매도)</th>
+                    <th className="px-4 py-2 text-right font-medium">평가손익 (잔여)</th>
+                    <th className="px-4 py-2 text-right font-medium">기간 손익</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
                   {bySymbol.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-4 py-8 text-center text-xs text-neutral-400">
-                        조회 기간 내 매수 체결이 없습니다.
+                      <td colSpan={11} className="px-4 py-8 text-center text-xs text-neutral-400">
+                        조회 기간 내 체결이 없습니다.
                       </td>
                     </tr>
                   ) : (
                     bySymbol.map((r) => {
                       const currentPrice = currentPrices[r.symbol];
                       const diffPct = currentPrice != null && r.avgPrice > 0 ? (currentPrice / r.avgPrice - 1) * 100 : null;
+                      const pnl = side === "ALL" ? periodPnl(r, currentPrice) : null;
                       return (
                       <tr key={r.symbol}>
                         <td className="px-4 py-2">
@@ -828,7 +910,7 @@ export default function TradesPage() {
                         </td>
                         <td className="px-4 py-2 text-right text-neutral-600 dark:text-neutral-300 tabular-nums">{r.buyCount}</td>
                         <td className="px-4 py-2 text-right text-neutral-600 dark:text-neutral-300 tabular-nums">{r.buyQty.toLocaleString()}</td>
-                        <td className="px-4 py-2 text-right text-neutral-700 dark:text-neutral-300 tabular-nums">{fmt(r.avgPrice)}</td>
+                        <td className="px-4 py-2 text-right text-neutral-700 dark:text-neutral-300 tabular-nums">{r.buyQty > 0 ? fmt(r.avgPrice) : <span className="text-neutral-400">—</span>}</td>
                         <td className="px-4 py-2 text-right tabular-nums">
                           {currentPrice != null ? (
                             <div>
@@ -862,6 +944,41 @@ export default function TradesPage() {
                           )}
                         </td>
                         <td className="px-4 py-2 text-right font-medium text-red-600 dark:text-red-400 tabular-nums">{fmt(r.buyAmount)}</td>
+                        <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap">
+                          {r.sellQty > 0 ? (
+                            <div>
+                              <span className={krChangeClass(r.realizedPnl)}>
+                                {signed(r.realizedPnl)}
+                                {(r.pnlEstimated || r.pnlMissing) && (
+                                  <span title="원가를 추정했거나 알 수 없는 매도가 있습니다" className="ml-1 cursor-help text-amber-500">*</span>
+                                )}
+                              </span>
+                              <p className="text-[10px] text-neutral-400">매도 {r.sellQty.toLocaleString()}주</p>
+                            </div>
+                          ) : (
+                            <span className="text-neutral-400">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap">
+                          {pnl && r.openQty > 0 ? (
+                            <div>
+                              <span className={krChangeClass(pnl.unrealized)}>{signed(pnl.unrealized)}</span>
+                              <p className="text-[10px] text-neutral-400">잔여 {r.openQty.toLocaleString()}주</p>
+                            </div>
+                          ) : (
+                            <span className="text-neutral-400">{r.openQty > 0 && side === "ALL" ? "…" : "—"}</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap">
+                          {pnl ? (
+                            <span className={`font-medium ${krChangeClass(pnl.total)}`}>
+                              {signed(pnl.total)}
+                              {pnl.cost > 0 && <span className="ml-1.5 text-[11px]">{signedPct((pnl.total / pnl.cost) * 100)}</span>}
+                            </span>
+                          ) : (
+                            <span className="text-neutral-400">{side === "ALL" ? "…" : "—"}</span>
+                          )}
+                        </td>
                       </tr>
                       );
                     })
@@ -870,7 +987,7 @@ export default function TradesPage() {
               </table>
             </div>
             <p className="border-t border-[var(--border-subtle)] px-4 py-2 text-[11px] text-neutral-400">
-              단가 = 매수금액 ÷ 수량 · 비용(KIS) = KIS 동기화 체결의 수량×단가 합 · 레버리지 연결 = 부채관리 대출 실행일 이후 매수분
+              단가 = 매수금액 ÷ 수량 · 비용(KIS) = KIS 동기화 체결의 수량×단가 합 · 레버리지 연결 = 부채관리 대출 실행일 이후 매수분 · 기간 손익 = 기간 매도의 실현손익(세후) + 기간 매수분 중 남은 수량의 평가손익(현재가 기준) · 매도 수량은 기간 매수분에서 먼저 차감 · 기간 전부터 보유만 한 주식의 가격 변동은 제외
             </p>
           </div>
 

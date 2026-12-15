@@ -20,6 +20,7 @@ import {
   Layers,
   History,
   Trash2,
+  Download,
 } from "lucide-react";
 import {
   api,
@@ -32,6 +33,7 @@ import {
 import { krChangeClass, krSignedMediumClass } from "@/lib/krMarketColors";
 import { netSellProceeds } from "@/lib/tax";
 import { computeTargetAverage } from "@/lib/priceTargetUtils";
+import { downloadHoldingsMarkdown } from "@/lib/holdingsExport";
 import { PortfolioAIAnalysis } from "@/components/portfolio/portfolio-ai-analysis";
 
 function tradeLookbackStart(years = 3): string {
@@ -838,7 +840,7 @@ function PortfolioContent() {
             국내 {krxStocks.length}개 · 해외 {usStocks.length}개 · 수동 입력 종목은 KIS 동기화 시 잔고가 덮어쓰이지 않음
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => {
@@ -857,6 +859,19 @@ function PortfolioContent() {
           >
             <Plus size={14} />
             종목 추가
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              const privacy = await api.getPrivacy().catch(() => null);
+              downloadHoldingsMarkdown(stocks, privacy?.enabled ?? false);
+            }}
+            disabled={stocks.length === 0}
+            title="보유 종목·평균 매수가·수량을 md 파일로 내려받습니다"
+            className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-sm font-medium text-neutral-700 hover:bg-[var(--surface-elevated)] disabled:opacity-50 dark:text-neutral-300"
+          >
+            <Download size={14} />
+            MD 내보내기
           </button>
           <button
             type="button"

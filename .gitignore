@@ -25,6 +25,9 @@ backend/data/backend.pid
 backend/data/kr_snapshot_cache.json
 backend/data/price_catchup_state.json
 backend/data/ledger_inbox.json
+backend/data/ledger_inbox.demo.json
+backend/data/privacy_mode.on
+backend/*.db.building
 backend/nohup.out
 backend/.vercel
 /stockmind.db
